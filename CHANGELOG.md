@@ -1,13 +1,12 @@
-# TRACE PWA 0.3
+# TRACE PWA 0.6
 
-- Added full map bearing: two-finger twist, bearing slider, north reset, bearing persistence.
-- Added hybrid layer: Esri World Imagery plus Esri place/boundary labels.
-- Extended map zoom ceiling to level 23; aligned the satellite and hybrid overlay tile ceilings with available Esri tile levels.
-- Added explicit place search through Nominatim, throttling and local result cache; no autocomplete.
-- Added PNG map snapshot preview/share/download with CORS-aware rendering and a visible fallback for blocked tile capture.
-- Added saved map views (center, zoom, bearing, layer), quick coordinate copy, scale bar, distance/area measuring mode.
-- Manual route drawing remains independent of GPS; manual route vertices are all exposed for editing.
-- JSON backup now includes saved map views as well as routes, pins and photos.
-- Kept IndexedDB database name and schema unchanged (`trace-local-db`, version 1) to preserve v0.1/v0.2 records in the same Safari profile.
-- Updated service worker cache namespace to `trace-shell-v3` and added `update-v0.3.html` to switch an existing v0.2 installation without clearing local data.
-- Documented Esri legacy label-layer retirement on 31 Dec 2029 and the limits of offline tile loading.
+- Replaced two separate GPS start/stop controls with one explicit stateful toggle button.
+- Removed zoom +/- buttons and all zoom/rotation sliders; pinch, double-tap and two-finger rotate remain.
+- Simplified the header and removed the duplicated My Data button.
+- Refined iPhone-style hierarchy, spacing and restrained Liquid Glass surfaces.
+- Reduced visual jitter from tiled layers by removing unnecessary tile transform hints and tuning Leaflet inertia/zoom behavior.
+- Improved geolocation fallback and clear error feedback.
+- Faster Photon autocomplete (220 ms debounce), immediate local-pin suggestions and cached remote results.
+- Increased route snapping tolerance for new user pins to 84 screen pixels.
+- Replaced the app icon with a minimal folded-map/route symbol.
+- Preserved IndexedDB database name/version and stores for existing route/pin data.

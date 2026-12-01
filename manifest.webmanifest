@@ -1,8 +1,8 @@
 {
-  "name": "TRACE — Personal Field Map",
+  "name": "TRACE — карта мест",
   "short_name": "TRACE",
   "description": "Личная карта маршрутов, GPS-треков и мест с фотографиями.",
-  "start_url": "./?v=0.3",
+  "start_url": "./?v=0.6",
   "scope": "./",
   "display": "standalone",
   "background_color": "#0a0c11",

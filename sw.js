@@ -1,5 +1,5 @@
-const CACHE_NAME = 'trace-shell-v3';
-const SHELL = ['./', './index.html', './styles.css?v=0.3', './app.js?v=0.3', './manifest.webmanifest', './icon.svg', './apple-touch-icon.png'];
+const CACHE_NAME = 'trace-shell-v6';
+const SHELL = ['./', './index.html', './styles.css?v=0.6', './app.js?v=0.6', './manifest.webmanifest', './icon.svg', './apple-touch-icon.png', './update-v0.6.html'];
 const LIBRARY = [
   'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js',
   'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css',
@@ -44,5 +44,5 @@ self.addEventListener('fetch', event => {
       }
     })());
   }
-  // Public OSM/Esri map tiles and geocoder calls are not bulk-downloaded or precached.
+  // Public OSM/Esri map tiles and Photon autocomplete are not bulk-downloaded or precached.
 });
