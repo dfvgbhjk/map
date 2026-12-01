@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+  <meta name="theme-color" content="#0b0d12" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="TRACE" />
+  <meta name="description" content="TRACE — личная карта маршрутов, GPS-треков и мест с фотографиями." />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+  <link rel="stylesheet" href="styles.css" />
+  <title>TRACE</title>
+</head>
+<body>
+  <main class="app" id="app">
+    <header class="topbar">
+      <div class="brand"><div class="brand-mark">T</div><div><div class="brand-name">TRACE</div><div class="brand-sub">PERSONAL FIELD MAP</div></div></div>
+      <div class="top-status"><span class="status-dot" id="statusDot"></span><span id="statusText">ГОТОВ</span></div>
+      <button class="icon-button header-menu" id="menuButton" aria-label="Меню">•••</button>
+    </header>
+
+    <section class="map-wrap" id="mapWrap">
+      <div id="map" class="map" aria-label="Интерактивная карта">
+        <div id="tileLayer" class="tile-layer"></div>
+        <svg id="overlay" class="overlay" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div id="markerLayer" class="marker-layer"></div>
+        <div id="currentMarker" class="current-marker hidden"><span></span></div>
+      </div>
+      <div class="map-attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> contributors</div>
+      <div class="map-hint" id="mapHint"><b>Карта готова.</b><br>Найди своё местоположение кнопкой ⦿ или перемести карту вручную.</div>
+      <div class="map-tools">
+        <button class="map-tool" id="locateButton" title="Моё местоположение">⌖</button>
+        <button class="map-tool" id="zoomIn" title="Приблизить">＋</button>
+        <button class="map-tool" id="zoomOut" title="Отдалить">−</button>
+        <button class="map-tool" id="expandButton" title="Развернуть карту">⛶</button>
+      </div>
+      <div class="coordinate-chip" id="coordinateChip">GPS НЕ ЗАПУЩЕН</div>
+    </section>
+
+    <section class="action-dock">
+      <div class="mode-row">
+        <button class="mode-button active" data-mode="move"><span>⌖</span>Обзор</button>
+        <button class="mode-button" data-mode="draw"><span>⌁</span>Рисовать</button>
+        <button class="mode-button" data-mode="pin"><span>＋</span>Точка</button>
+      </div>
+      <div class="primary-row">
+        <button class="record-button" id="recordButton"><span class="record-icon"></span><span id="recordText">Начать GPS-запись</span></button>
+        <button class="dock-button" id="libraryButton"><span>▤</span><small>Мои данные</small></button>
+      </div>
+      <div class="draw-footer hidden" id="drawFooter"><span id="drawCount">Точек линии: 0</span><button class="text-button" id="undoDraw">Отменить</button><button class="small-primary" id="finishDraw">Сохранить линию</button><button class="text-button" id="cancelDraw">Сбросить</button></div>
+    </section>
+
+    <section class="panel hidden" id="panel" aria-live="polite">
+      <div class="panel-scrim" id="panelScrim"></div>
+      <div class="panel-card" id="panelCard">
+        <div class="panel-grabber"></div>
+        <div id="panelContent"></div>
+      </div>
+    </section>
+
+    <section class="modal hidden" id="modal">
+      <div class="modal-scrim" data-close-modal></div>
+      <div class="modal-card"><div class="modal-head"><div><div class="eyebrow" id="modalEyebrow">НОВАЯ ТОЧКА</div><h2 id="modalTitle">Место</h2></div><button class="icon-button" data-close-modal aria-label="Закрыть">×</button></div><div id="modalBody"></div></div>
+    </section>
+    <div class="toast" id="toast"></div>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
