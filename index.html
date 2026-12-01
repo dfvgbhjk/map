@@ -11,7 +11,8 @@
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="apple-touch-icon.png" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous" />
+  <link rel="stylesheet" href="styles.css?v=0.2" />
   <title>TRACE</title>
 </head>
 <body>
@@ -19,54 +20,62 @@
     <header class="topbar">
       <div class="brand"><div class="brand-mark">T</div><div><div class="brand-name">TRACE</div><div class="brand-sub">PERSONAL FIELD MAP</div></div></div>
       <div class="top-status"><span class="status-dot" id="statusDot"></span><span id="statusText">ГОТОВ</span></div>
-      <button class="icon-button header-menu" id="menuButton" aria-label="Меню">•••</button>
+      <button class="icon-button" id="libraryButton" aria-label="Мои данные" title="Мои данные">▤</button>
     </header>
 
-    <section class="map-wrap" id="mapWrap">
-      <div id="map" class="map" aria-label="Интерактивная карта">
-        <div id="tileLayer" class="tile-layer"></div>
-        <svg id="overlay" class="overlay" xmlns="http://www.w3.org/2000/svg"></svg>
-        <div id="markerLayer" class="marker-layer"></div>
-        <div id="currentMarker" class="current-marker hidden"><span></span></div>
+    <section class="map-shell" id="mapShell">
+      <div id="map" class="map" aria-label="Интерактивная карта"></div>
+      <div class="map-top-overlay">
+        <div class="layer-switch" role="group" aria-label="Тип карты">
+          <button class="layer-button active" data-layer="streets">КАРТА</button>
+          <button class="layer-button" data-layer="satellite">СПУТНИК</button>
+        </div>
+        <div class="map-top-actions">
+          <div class="zoom-controls"><button class="map-action" id="zoomInButton" title="Приблизить" aria-label="Приблизить">＋</button><button class="map-action" id="zoomOutButton" title="Отдалить" aria-label="Отдалить">−</button></div>
+          <button class="map-action" id="locateButton" title="Моё местоположение" aria-label="Моё местоположение">⌖</button>
+          <button class="map-action" id="fullMapButton" title="Развернуть карту" aria-label="Развернуть карту">⛶</button>
+        </div>
       </div>
-      <div class="map-attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> contributors</div>
-      <div class="map-hint" id="mapHint"><b>Карта готова.</b><br>Найди своё местоположение кнопкой ⦿ или перемести карту вручную.</div>
-      <div class="map-tools">
-        <button class="map-tool" id="locateButton" title="Моё местоположение">⌖</button>
-        <button class="map-tool" id="zoomIn" title="Приблизить">＋</button>
-        <button class="map-tool" id="zoomOut" title="Отдалить">−</button>
-        <button class="map-tool" id="expandButton" title="Развернуть карту">⛶</button>
-      </div>
-      <div class="coordinate-chip" id="coordinateChip">GPS НЕ ЗАПУЩЕН</div>
+      <div class="map-bottom-info"><span id="coordinateChip">МЕСТОПОЛОЖЕНИЕ НЕ ОПРЕДЕЛЕНО</span></div>
+      <div class="map-help" id="mapHelp"><span class="help-icon">⌖</span><span><b>Карта готова</b><small>Двигай одним пальцем · приближай двумя</small></span><button id="dismissHelp" aria-label="Скрыть подсказку">×</button></div>
     </section>
 
-    <section class="action-dock">
-      <div class="mode-row">
-        <button class="mode-button active" data-mode="move"><span>⌖</span>Обзор</button>
-        <button class="mode-button" data-mode="draw"><span>⌁</span>Рисовать</button>
-        <button class="mode-button" data-mode="pin"><span>＋</span>Точка</button>
+    <section class="dock" id="dock">
+      <div class="mode-tabs">
+        <button class="mode-tab active" data-mode="move"><span class="mode-icon">⌖</span><span>Обзор</span></button>
+        <button class="mode-tab" data-mode="draw"><span class="mode-icon">⌁</span><span>Линия</span></button>
+        <button class="mode-tab" data-mode="pin"><span class="mode-icon">＋</span><span>Точка</span></button>
       </div>
-      <div class="primary-row">
-        <button class="record-button" id="recordButton"><span class="record-icon"></span><span id="recordText">Начать GPS-запись</span></button>
-        <button class="dock-button" id="libraryButton"><span>▤</span><small>Мои данные</small></button>
+      <div class="dock-main">
+        <button class="record-button" id="recordButton"><span class="record-dot"></span><span id="recordText">Начать GPS-запись</span></button>
+        <button class="dock-secondary" id="myDataButton"><span>▤</span><small>Мои места</small></button>
       </div>
-      <div class="draw-footer hidden" id="drawFooter"><span id="drawCount">Точек линии: 0</span><button class="text-button" id="undoDraw">Отменить</button><button class="small-primary" id="finishDraw">Сохранить линию</button><button class="text-button" id="cancelDraw">Сбросить</button></div>
+      <div class="draw-toolbar hidden" id="drawToolbar">
+        <div class="draw-hint"><b id="drawStatus">Рисование линии</b><span id="drawCount">Касайся карты, чтобы ставить вершины</span></div>
+        <div class="draw-actions">
+          <button class="tool-button" id="undoDraw" title="Отменить последнее действие">↶</button>
+          <button class="tool-button" id="finishDraw">Готово</button>
+          <button class="tool-button subtle" id="cancelDraw">Отмена</button>
+        </div>
+      </div>
+      <div class="edit-toolbar hidden" id="editToolbar">
+        <div><b>Редактирование линии</b><small>Перетаскивай круглые вершины</small></div>
+        <button class="tool-button" id="finishEdit">Готово</button>
+      </div>
     </section>
 
-    <section class="panel hidden" id="panel" aria-live="polite">
+    <section class="panel hidden" id="panel">
       <div class="panel-scrim" id="panelScrim"></div>
-      <div class="panel-card" id="panelCard">
-        <div class="panel-grabber"></div>
-        <div id="panelContent"></div>
-      </div>
+      <div class="panel-card"><div class="panel-grabber"></div><div id="panelContent"></div></div>
     </section>
 
     <section class="modal hidden" id="modal">
       <div class="modal-scrim" data-close-modal></div>
-      <div class="modal-card"><div class="modal-head"><div><div class="eyebrow" id="modalEyebrow">НОВАЯ ТОЧКА</div><h2 id="modalTitle">Место</h2></div><button class="icon-button" data-close-modal aria-label="Закрыть">×</button></div><div id="modalBody"></div></div>
+      <div class="modal-card"><div class="modal-head"><div><div class="eyebrow" id="modalEyebrow">НОВАЯ ТОЧКА</div><h2 id="modalTitle">Место</h2></div><button class="icon-button close-button" data-close-modal aria-label="Закрыть">×</button></div><div id="modalBody"></div></div>
     </section>
     <div class="toast" id="toast"></div>
   </main>
-  <script src="app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
+  <script src="app.js?v=0.2"></script>
 </body>
 </html>

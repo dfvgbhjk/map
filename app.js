@@ -1,323 +1,132 @@
-/* TRACE PWA — first prototype. Map tiles are online; route and place data are stored locally. */
-const $ = (selector, root = document) => root.querySelector(selector);
-const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-const DB_NAME = 'trace-local-db';
-const DB_VERSION = 1;
-const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-const COLORS = ['#9c84e8','#5f9fe6','#58b99b','#d19a58','#d66e85','#8c9aaa','#c3b66b'];
-const EMOJIS = ['📍','⭐','🏚️','🌳','🪦','🏛️','🌉','🚪','🧭','📷','❗','❤️'];
-
-let db;
-let routes = [];
-let pins = [];
-let currentMode = 'move';
-let center = { lat: 0, lng: 0 };
-let zoom = 3;
-let currentPosition = null;
-let watchId = null;
-let activeRouteId = null;
-let draftRoute = [];
-let editRouteId = null;
-let movePinId = null;
-let dragState = null;
-let vertexDrag = null;
+/* TRACE PWA 0.2 — Leaflet map engine, local tracks and photo points. */
+const $ = (s, root=document) => root.querySelector(s);
+const $$ = (s, root=document) => [...root.querySelectorAll(s)];
+const DB_NAME='trace-local-db', DB_VERSION=1;
+const STREET_URL='https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const SATELLITE_URL='https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const COLORS=['#9c84e8','#5f9fe6','#58b99b','#d19a58','#d66e85','#8c9aaa','#c3b66b'];
+const EMOJIS=['📍','⭐','🏚️','🌳','🪦','🏛️','🌉','🚪','🧭','📷','❗','❤️'];
+let db, map, streetLayer, satelliteLayer, activeBaseLayer='streets';
+let routes=[], pins=[], mode='move', activeRouteId=null, watchId=null, currentPosition=null;
+let routeLayers, pinLayers, editHandleLayers, currentLocationLayer, draftLine, draftVertexLayer;
+let pendingResumeId=null;
+let draftPoints=[], editingRouteId=null, movingPinId=null, wakeLock=null, lastSavedAt=0;
 let toastTimer;
-let lastSavedAt = 0;
-let wakeLock = null;
 
-const mapEl = $('#map');
-const tileLayer = $('#tileLayer');
-const overlay = $('#overlay');
-const markerLayer = $('#markerLayer');
-const panel = $('#panel');
-const panelContent = $('#panelContent');
-const modal = $('#modal');
+function uid(){return crypto.randomUUID?crypto.randomUUID():`${Date.now()}-${Math.random().toString(16).slice(2)}`;}
+function escapeHTML(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function escapeAttr(v){return escapeHTML(v).replace(/`/g,'&#96;');}
+function formatDate(v){return new Date(v).toLocaleString('ru-RU',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});}
+function formatDuration(start,end=Date.now()){let n=Math.max(0,Math.floor(((end||start)-start)/1000));const h=Math.floor(n/3600),m=Math.floor(n%3600/60),s=n%60;return h?`${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`:`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;}
+function metersBetween(a,b){const r=6371000,rad=v=>v*Math.PI/180,dl=rad(b.lat-a.lat),dn=rad(b.lng-a.lng),x=Math.sin(dl/2)**2+Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(dn/2)**2;return 2*r*Math.asin(Math.sqrt(x));}
+function distanceOf(route){let d=0;for(let i=1;i<(route.points||[]).length;i++)d+=metersBetween(route.points[i-1],route.points[i]);return d;}
+function formatDistance(m){return m<1000?`${Math.round(m)} м`:`${(m/1000).toFixed(2).replace('.',',')} км`;}
+function toast(msg){const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('show'),2700);}
+function status(msg,live=false){$('#statusText').textContent=msg.toUpperCase();$('#statusDot').classList.toggle('live',live);}
+function dbOpen(){return new Promise((resolve,reject)=>{const req=indexedDB.open(DB_NAME,DB_VERSION);req.onupgradeneeded=()=>{const d=req.result;if(!d.objectStoreNames.contains('routes'))d.createObjectStore('routes',{keyPath:'id'});if(!d.objectStoreNames.contains('pins'))d.createObjectStore('pins',{keyPath:'id'});};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}
+function dbPut(store,item){return new Promise((resolve,reject)=>{const tx=db.transaction(store,'readwrite');tx.objectStore(store).put(item);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});}
+function dbDelete(store,key){return new Promise((resolve,reject)=>{const tx=db.transaction(store,'readwrite');tx.objectStore(store).delete(key);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});}
+function dbAll(store){return new Promise((resolve,reject)=>{const tx=db.transaction(store,'readonly');const rq=tx.objectStore(store).getAll();rq.onsuccess=()=>resolve(rq.result||[]);rq.onerror=()=>reject(rq.error);});}
+function saveCamera(){try{const c=map.getCenter();localStorage.setItem('trace-map-view-v2',JSON.stringify({lat:c.lat,lng:c.lng,zoom:map.getZoom(),layer:activeBaseLayer}));}catch{}}
+function setupMap(){
+  let saved=null;try{saved=JSON.parse(localStorage.getItem('trace-map-view-v2')||'null');}catch{}
+  const start=[saved?.lat??55.75,saved?.lng??37.61],startZoom=saved?.zoom??5;
+  map=L.map('map',{center:start,zoom:startZoom,minZoom:2,maxZoom:22,zoomControl:false,attributionControl:true,
+    dragging:true,touchZoom:true,doubleClickZoom:true,scrollWheelZoom:true,boxZoom:false,keyboard:true,tap:true,tapHold:true,tapTolerance:14,
+    zoomSnap:0.25,zoomDelta:0.5,wheelDebounceTime:65,wheelPxPerZoomLevel:110,
+    inertia:true,inertiaDeceleration:3200,inertiaMaxSpeed:1400,bounceAtZoomLimits:false,
+    zoomAnimation:true,fadeAnimation:true,markerZoomAnimation:true,preferCanvas:true});
+  streetLayer=L.tileLayer(STREET_URL,{maxZoom:22,maxNativeZoom:19,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap contributors</a>',updateWhenIdle:true,updateWhenZooming:false,keepBuffer:3});
+  satelliteLayer=L.tileLayer(SATELLITE_URL,{maxZoom:22,maxNativeZoom:22,attribution:'Imagery &copy; Esri, Vantor, Earthstar Geographics, and the GIS User Community',updateWhenIdle:true,updateWhenZooming:false,keepBuffer:3});
+  (saved?.layer==='satellite'?satelliteLayer:streetLayer).addTo(map);activeBaseLayer=saved?.layer==='satellite'?'satellite':'streets';updateLayerButtons();
+  routeLayers=L.featureGroup().addTo(map);pinLayers=L.layerGroup().addTo(map);editHandleLayers=L.layerGroup().addTo(map);draftVertexLayer=L.layerGroup().addTo(map);
+  currentLocationLayer=L.layerGroup().addTo(map);
+  map.on('click',onMapClick);map.on('moveend zoomend',()=>{saveCamera();updateCoordinates();});
+  map.on('tileerror',()=>{if(!window._traceTileErrorShown){window._traceTileErrorShown=true;toast('Не удалось загрузить часть карты. Проверь интернет.');}});
+  if(saved?.layer!=='satellite')activeBaseLayer='streets';
+  updateCoordinates();
+}
+function updateLayerButtons(){$$('[data-layer]').forEach(b=>b.classList.toggle('active',b.dataset.layer===activeBaseLayer));}
+function changeLayer(name){if(name===activeBaseLayer)return;map.removeLayer(activeBaseLayer==='streets'?streetLayer:satelliteLayer);(name==='satellite'?satelliteLayer:streetLayer).addTo(map);activeBaseLayer=name;updateLayerButtons();saveCamera();toast(name==='satellite'?'Спутниковые снимки Esri':'Обычная карта OpenStreetMap');}
+$$('[data-layer]').forEach(b=>b.addEventListener('click',()=>changeLayer(b.dataset.layer)));
+function updateCoordinates(){const el=$('#coordinateChip');const z=map.getZoom().toFixed(2).replace(/\.00$/,'');if(currentPosition)el.textContent=`${currentPosition.lat.toFixed(5)}, ${currentPosition.lng.toFixed(5)} · GPS ±${Math.round(currentPosition.accuracy||0)} М`;else el.textContent=`МАСШТАБ ${z} · GPS НЕ ВКЛЮЧЁН`;}
+function pinIcon(pin){return L.divIcon({className:'trace-pin-icon',html:`<div class="trace-pin" style="--pin-color:${pin.color||COLORS[0]}"><span>${escapeHTML(pin.emoji||'📍')}</span></div>`,iconSize:[33,37],iconAnchor:[16,35],popupAnchor:[0,-32]});}
+function vertexIcon(){return L.divIcon({className:'trace-vertex-icon',html:'<div class="trace-vertex"></div>',iconSize:[19,19],iconAnchor:[9,9]});}
+function renderRoutes(){routeLayers.clearLayers();editHandleLayers.clearLayers();for(const route of routes){if(!route.points||route.points.length<2)continue;const line=L.polyline(route.points.map(p=>[p.lat,p.lng]),{color:route.color||'#9c84e8',weight:route.id===activeRouteId?6:4,opacity:.94,lineCap:'round',lineJoin:'round',dashArray:route.status==='paused'?'7 7':null}).addTo(routeLayers);line.on('click',e=>{L.DomEvent.stopPropagation(e);openRouteDetail(route.id);});if(editingRouteId===route.id){const stride=Math.max(1,Math.ceil(route.points.length/80));route.points.forEach((point,index)=>{if(index%stride!==0&&index!==route.points.length-1)return;const handle=L.marker([point.lat,point.lng],{icon:vertexIcon(),draggable:true,autoPan:true,riseOnHover:true,zIndexOffset:1000,keyboard:false}).addTo(editHandleLayers);handle.on('drag',()=>{const ll=handle.getLatLng();route.points[index]={...route.points[index],lat:ll.lat,lng:ll.lng};line.setLatLngs(route.points.map(p=>[p.lat,p.lng]));});handle.on('dragend',async()=>{const ll=handle.getLatLng();route.points[index]={...route.points[index],lat:ll.lat,lng:ll.lng};route.updatedAt=Date.now();await dbPut('routes',route);updateCoordinates();toast('Вершина сохранена');});});}}
+  if(draftLine){routeLayers.addLayer(draftLine);} }
+function renderPins(){pinLayers.clearLayers();for(const pin of pins){const marker=L.marker([pin.lat,pin.lng],{icon:pinIcon(pin),keyboard:false,riseOnHover:true}).addTo(pinLayers);marker.on('click',e=>{L.DomEvent.stopPropagation(e);openPinDetail(pin.id);});}}
+function renderCurrentPosition(){currentLocationLayer.clearLayers();if(!currentPosition)return;L.circle([currentPosition.lat,currentPosition.lng],{radius:Math.max(4,Math.min(25,currentPosition.accuracy||8)),color:'#347fff',weight:1,fillColor:'#347fff',fillOpacity:.08,interactive:false}).addTo(currentLocationLayer);L.circleMarker([currentPosition.lat,currentPosition.lng],{radius:6,color:'#fff',weight:2,fillColor:'#347fff',fillOpacity:1,interactive:false}).addTo(currentLocationLayer);updateCoordinates();}
+function renderDraft(){draftVertexLayer.clearLayers();draftPoints.forEach((p,i)=>L.circleMarker([p.lat,p.lng],{radius:5,color:'#fff',weight:2,fillColor:'#8c75d5',fillOpacity:1,interactive:false}).addTo(draftVertexLayer));if(draftLine){draftLine.setLatLngs(draftPoints.map(p=>[p.lat,p.lng]));}else if(draftPoints.length>1){draftLine=L.polyline(draftPoints.map(p=>[p.lat,p.lng]),{color:'#b8a4ff',weight:4,dashArray:'8 7',lineCap:'round',lineJoin:'round'}).addTo(routeLayers);}renderRoutes();}
+function refreshAll(){renderRoutes();renderPins();renderCurrentPosition();}
 
-function openDB(){
-  return new Promise((resolve,reject)=>{
-    const request = indexedDB.open(DB_NAME,DB_VERSION);
-    request.onupgradeneeded = () => {
-      const database = request.result;
-      if(!database.objectStoreNames.contains('routes')) database.createObjectStore('routes',{keyPath:'id'});
-      if(!database.objectStoreNames.contains('pins')) database.createObjectStore('pins',{keyPath:'id'});
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-function dbPut(store,item){return new Promise((resolve,reject)=>{const tx=db.transaction(store,'readwrite');tx.objectStore(store).put(item);tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);});}
-function dbDelete(store,id){return new Promise((resolve,reject)=>{const tx=db.transaction(store,'readwrite');tx.objectStore(store).delete(id);tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);});}
-function dbAll(store){return new Promise((resolve,reject)=>{const tx=db.transaction(store,'readonly');const req=tx.objectStore(store).getAll();req.onsuccess=()=>resolve(req.result||[]);req.onerror=()=>reject(req.error);});}
-function id(){return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;}
-function fmtDate(value){return new Date(value).toLocaleString('ru-RU',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});}
-function fmtDistance(meters){return meters<1000?`${Math.round(meters)} м`:`${(meters/1000).toFixed(2).replace('.',',')} км`;}
-function distance(a,b){const r=6371000,rad=v=>v*Math.PI/180;const dLat=rad(b.lat-a.lat),dLng=rad(b.lng-a.lng);const q=Math.sin(dLat/2)**2+Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(dLng/2)**2;return 2*r*Math.asin(Math.sqrt(q));}
-function routeDistance(route){let sum=0;for(let i=1;i<(route.points||[]).length;i++)sum+=distance(route.points[i-1],route.points[i]);return sum;}
-function toast(message){const el=$('#toast');el.textContent=message;el.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('show'),2800);}
-function setStatus(text,live=false){$('#statusText').textContent=text.toUpperCase();$('#statusDot').classList.toggle('live',live);}
-async function requestScreenWakeLock(){try{if('wakeLock' in navigator){wakeLock=await navigator.wakeLock.request('screen');wakeLock.addEventListener('release',()=>{wakeLock=null;});}}catch(error){console.warn('Wake lock unavailable:',error);}}
-async function releaseScreenWakeLock(){if(wakeLock){try{await wakeLock.release();}catch{}wakeLock=null;}}
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&watchId!==null&&!wakeLock)requestScreenWakeLock();});
-function setHint(html){$('#mapHint').innerHTML=html;$('#mapHint').classList.remove('hidden');}
-function hideHint(){ $('#mapHint').classList.add('hidden'); }
-function setMode(mode){
-  if(mode!=='move')movePinId=null;
-  currentMode=mode;
-  $$('[data-mode]').forEach(button=>button.classList.toggle('active',button.dataset.mode===mode));
-  if(mode==='draw'){
-    draftRoute=[];$('#drawFooter').classList.remove('hidden');$('#drawCount').textContent='Точек линии: 0';
-    setHint('<b>Рисование маршрута</b><br>Касайся карты, чтобы добавлять вершины линии. Затем нажми «Сохранить линию».');
-  }else if(mode==='pin'){
-    $('#drawFooter').classList.add('hidden');setHint('<b>Новая точка</b><br>Коснись нужного места на карте — откроется редактор точки.');
-  }else{
-    $('#drawFooter').classList.add('hidden');hideHint();
-  }
-  renderMap();
-}
+function onMapClick(event){const pos={lat:event.latlng.lat,lng:event.latlng.lng};if(movingPinId){const pin=pins.find(p=>p.id===movingPinId);if(pin){pin.lat=pos.lat;pin.lng=pos.lng;pin.updatedAt=Date.now();dbPut('pins',pin).then(()=>{movingPinId=null;setMode('move');renderPins();openPinDetail(pin.id);toast('Точка перемещена');});}return;}
+  if(mode==='draw'){draftPoints.push(pos);$('#drawCount').textContent=`Вершин: ${draftPoints.length} · перетаскивание карты работает как обычно`;if(!draftLine)draftLine=L.polyline([], {color:'#b8a4ff',weight:4,dashArray:'8 7',lineCap:'round',lineJoin:'round'}).addTo(map);draftLine.setLatLngs(draftPoints.map(p=>[p.lat,p.lng]));L.circleMarker([pos.lat,pos.lng],{radius:5,color:'#fff',weight:2,fillColor:'#8c75d5',fillOpacity:1,interactive:false}).addTo(draftVertexLayer);return;}
+  if(mode==='pin'){openPinForm(pos);}}
+function clearDraft(){draftPoints=[];if(draftLine){map.removeLayer(draftLine);draftLine=null;}draftVertexLayer.clearLayers();$('#drawCount').textContent='Касайся карты, чтобы ставить вершины';}
+function setMode(next){if(next!=='move')movingPinId=null;mode=next;$$('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===next));$('#drawToolbar').classList.toggle('hidden',next!=='draw');if(next!=='draw')clearDraft();if(next==='draw'){$('#drawStatus').textContent='Рисование маршрута';$('#drawCount').textContent='Касайся карты: один тап — одна вершина';$('#mapHelp').classList.remove('hidden');$('#mapHelp b').textContent='Режим рисования';$('#mapHelp small').textContent='Тап — добавить вершину · двигай карту для панорамирования';map.doubleClickZoom.disable();}else if(next==='pin'){ $('#mapHelp').classList.remove('hidden');$('#mapHelp b').textContent='Добавление точки';$('#mapHelp small').textContent='Коснись карты в месте, которое хочешь отметить';map.doubleClickZoom.enable();}else{ $('#mapHelp').classList.add('hidden');map.doubleClickZoom.enable();}}
+$$('[data-mode]').forEach(b=>b.addEventListener('click',()=>setMode(b.dataset.mode)));
+$('#dismissHelp').addEventListener('click',()=>$('#mapHelp').classList.add('hidden'));
+$('#undoDraw').addEventListener('click',()=>{if(!draftPoints.length)return;draftPoints.pop();if(draftLine)draftLine.setLatLngs(draftPoints.map(p=>[p.lat,p.lng]));draftVertexLayer.clearLayers();draftPoints.forEach(p=>L.circleMarker([p.lat,p.lng],{radius:5,color:'#fff',weight:2,fillColor:'#8c75d5',fillOpacity:1,interactive:false}).addTo(draftVertexLayer));$('#drawCount').textContent=`Вершин: ${draftPoints.length} · последнее действие отменено`;});
+$('#cancelDraw').addEventListener('click',()=>{clearDraft();setMode('move');toast('Черновик линии отменён');});
+$('#finishDraw').addEventListener('click',()=>{if(draftPoints.length<2){toast('Для маршрута нужны хотя бы две вершины');return;}openRouteForm();});
+$('#finishEdit').addEventListener('click',()=>{editingRouteId=null;$('#editToolbar').classList.add('hidden');refreshAll();toast('Редактирование завершено');});
 
-// Web Mercator projection in world pixels.
-function project(latlng,z=zoom){
-  const size=256*Math.pow(2,z);const lat=Math.max(-85.05112878,Math.min(85.05112878,latlng.lat));
-  const x=(latlng.lng+180)/360*size;
-  const sin=Math.sin(lat*Math.PI/180);
-  const y=(0.5-Math.log((1+sin)/(1-sin))/(4*Math.PI))*size;
-  return {x,y};
-}
-function unproject(point,z=zoom){
-  const size=256*Math.pow(2,z);const lng=point.x/size*360-180;
-  const n=Math.PI-2*Math.PI*point.y/size;const lat=180/Math.PI*Math.atan(Math.sinh(n));
-  return {lat,lng};
-}
-function worldOrigin(){const c=project(center);const rect=mapEl.getBoundingClientRect();return {x:rect.width/2-c.x,y:rect.height/2-c.y};}
-function toScreen(latlng){const world=project(latlng);const origin=worldOrigin();return {x:world.x+origin.x,y:world.y+origin.y};}
-function fromScreen(x,y){const origin=worldOrigin();return unproject({x:x-origin.x,y:y-origin.y});}
-function updateTiles(){
-  const rect=mapEl.getBoundingClientRect();if(!rect.width||!rect.height)return;
-  const origin=worldOrigin();const minX=Math.floor((-origin.x)/256)-1;const maxX=Math.floor((rect.width-origin.x)/256)+1;
-  const minY=Math.floor((-origin.y)/256)-1;const maxY=Math.floor((rect.height-origin.y)/256)+1;
-  const maxTile=Math.pow(2,zoom);const fragment=document.createDocumentFragment();
-  for(let ty=minY;ty<=maxY;ty++){
-    if(ty<0||ty>=maxTile)continue;
-    for(let tx=minX;tx<=maxX;tx++){
-      const wrapped=((tx%maxTile)+maxTile)%maxTile;
-      const image=document.createElement('img');image.alt='';image.draggable=false;
-      image.src=TILE_URL.replace('{z}',zoom).replace('{x}',wrapped).replace('{y}',ty);
-      image.style.left=`${tx*256+origin.x}px`;image.style.top=`${ty*256+origin.y}px`;
-      image.onerror=()=>image.classList.add('tile-error');fragment.appendChild(image);
-    }
-  }
-  tileLayer.replaceChildren(fragment);
-}
-function renderOverlay(){
-  const rect=mapEl.getBoundingClientRect();overlay.setAttribute('viewBox',`0 0 ${rect.width} ${rect.height}`);overlay.setAttribute('width',rect.width);overlay.setAttribute('height',rect.height);
-  const lines=[];
-  const all=[...routes];
-  if(activeRouteId){const active=routes.find(r=>r.id===activeRouteId);if(active&&!all.some(r=>r.id===active.id))all.push(active);}
-  for(const route of all){if(!route.points||route.points.length<2)continue;const coords=route.points.map(p=>{const s=toScreen(p);return `${s.x},${s.y}`;}).join(' ');const color=route.color||'#9c84e8';
-    lines.push(`<polyline points="${coords}" fill="none" stroke="#10131b" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" opacity=".55"/>`);
-    lines.push(`<polyline points="${coords}" fill="none" stroke="${color}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>`);
-  }
-  if(draftRoute.length>0){const coords=draftRoute.map(p=>{const s=toScreen(p);return `${s.x},${s.y}`;}).join(' ');if(draftRoute.length>1)lines.push(`<polyline points="${coords}" fill="none" stroke="#1c2432" stroke-width="8" stroke-linecap="round"/>`,`<polyline points="${coords}" fill="none" stroke="#c2afff" stroke-width="4" stroke-linecap="round" stroke-dasharray="7 5"/>`);}
-  overlay.innerHTML=lines.join('');
-  const marker=currentPosition?toScreen(currentPosition):null;const current=$('#currentMarker');if(marker){current.classList.remove('hidden');current.style.left=`${marker.x}px`;current.style.top=`${marker.y}px`;}else current.classList.add('hidden');
-}
-function renderMarkers(){
-  const fragment=document.createDocumentFragment();
-  pins.forEach(pin=>{const p=toScreen(pin);const button=document.createElement('button');button.className='map-marker';button.style.left=`${p.x}px`;button.style.top=`${p.y}px`;button.style.setProperty('--pin-color',pin.color||COLORS[0]);button.textContent=pin.emoji||'📍';button.title=pin.name||'Место';button.setAttribute('aria-label',pin.name||'Место');button.addEventListener('pointerdown',e=>e.stopPropagation());button.addEventListener('click',e=>{e.stopPropagation();openPinDetail(pin.id);});fragment.appendChild(button);});
-  if(editRouteId){const route=routes.find(r=>r.id===editRouteId);if(route){const stride=Math.max(1,Math.ceil(route.points.length/60));route.points.forEach((point,index)=>{if(index%stride!==0&&index!==route.points.length-1)return;const p=toScreen(point);const handle=document.createElement('div');handle.className='vertex';handle.style.left=`${p.x}px`;handle.style.top=`${p.y}px`;handle.dataset.route=route.id;handle.dataset.index=String(index);handle.title=`Вершина ${index+1}`;fragment.appendChild(handle);});}}
-  markerLayer.replaceChildren(fragment);
-}
-function renderMap(){updateTiles();renderOverlay();renderMarkers();updateCoordinateChip();}
-function updateCoordinateChip(){const el=$('#coordinateChip');if(currentPosition){el.textContent=`${currentPosition.lat.toFixed(5)}, ${currentPosition.lng.toFixed(5)} · ±${Math.round(currentPosition.accuracy||0)} М`; }else el.textContent='GPS НЕ ЗАПУЩЕН';}
-function setCenter(latlng,keepZoom=true){center={lat:Math.max(-85,Math.min(85,latlng.lat)),lng:latlng.lng};renderMap();}
-// Zoom around the map centre; keeping the geographic centre is enough for the first version.
-function changeZoom(delta){zoom=Math.max(2,Math.min(19,zoom+delta));renderMap();}
-
-function onMapPointerDown(e){
-  if(e.button!==undefined&&e.button!==0)return;
-  const vertex=e.target.closest('.vertex');
-  if(vertex){const routeId=vertex.dataset.route;const index=Number(vertex.dataset.index);vertexDrag={routeId,index,element:vertex};mapEl.setPointerCapture?.(e.pointerId);e.preventDefault();return;}
-  if(e.target.closest('.map-marker'))return;
-  dragState={x:e.clientX,y:e.clientY,lastX:e.clientX,lastY:e.clientY,moved:false,pointerId:e.pointerId};mapEl.setPointerCapture?.(e.pointerId);e.preventDefault();
-}
-function onMapPointerMove(e){
-  if(vertexDrag){const rect=mapEl.getBoundingClientRect();const latlng=fromScreen(e.clientX-rect.left,e.clientY-rect.top);const route=routes.find(r=>r.id===vertexDrag.routeId);if(route){route.points[vertexDrag.index]=latlng;const s=toScreen(latlng);vertexDrag.element.style.left=`${s.x}px`;vertexDrag.element.style.top=`${s.y}px`;renderOverlay();}return;}
-  if(!dragState)return;
-  const dx=e.clientX-dragState.lastX,dy=e.clientY-dragState.lastY;if(Math.abs(e.clientX-dragState.x)+Math.abs(e.clientY-dragState.y)>5)dragState.moved=true;
-  if(dragState.moved){const c=project(center);center=unproject({x:c.x-dx,y:c.y-dy});dragState.lastX=e.clientX;dragState.lastY=e.clientY;renderMap();}
-}
-async function onMapPointerUp(e){
-  if(vertexDrag){const route=routes.find(r=>r.id===vertexDrag.routeId);if(route)await dbPut('routes',route);vertexDrag=null;renderMap();toast('Вершина маршрута перемещена');return;}
-  if(!dragState)return;const wasMoved=dragState.moved;dragState=null;
-  if(!wasMoved){const rect=mapEl.getBoundingClientRect();const point=fromScreen(e.clientX-rect.left,e.clientY-rect.top);
-    if(movePinId){const pin=pins.find(p=>p.id===movePinId);if(pin){pin.lat=point.lat;pin.lng=point.lng;pin.updatedAt=Date.now();await dbPut('pins',pin);movePinId=null;hideHint();renderMap();toast('Метка перенесена');openPinDetail(pin.id);}return;}
-    if(currentMode==='pin')openPinForm(point);
-    else if(currentMode==='draw'){draftRoute.push(point);$('#drawCount').textContent=`Точек линии: ${draftRoute.length}`;renderOverlay();}
-  }
-}
-mapEl.addEventListener('pointerdown',onMapPointerDown);mapEl.addEventListener('pointermove',onMapPointerMove);mapEl.addEventListener('pointerup',onMapPointerUp);mapEl.addEventListener('pointercancel',()=>{dragState=null;vertexDrag=null;});
-mapEl.addEventListener('wheel',e=>{e.preventDefault();changeZoom(e.deltaY<0?1:-1);},{passive:false});
-mapEl.addEventListener('dblclick',e=>{e.preventDefault();changeZoom(1);});
-window.addEventListener('resize',()=>renderMap());
-
-async function startGPS(){
-  if(!('geolocation' in navigator)){toast('Геолокация недоступна в этом браузере');return;}
-  if(!window.isSecureContext){toast('Для GPS открой TRACE по HTTPS');return;}
-  if(watchId!==null)return;
-  if(!activeRouteId){const route={id:id(),name:`Прогулка ${new Date().toLocaleDateString('ru-RU')}`,type:'gps',status:'recording',createdAt:Date.now(),updatedAt:Date.now(),color:COLORS[0],points:[]};routes.unshift(route);activeRouteId=route.id;await dbPut('routes',route);}
-  else{const route=routes.find(r=>r.id===activeRouteId);if(route){route.status='recording';route.updatedAt=Date.now();await dbPut('routes',route);}}
-  $('#recordButton').classList.add('recording');$('#recordText').textContent='Остановить запись';setStatus('ЗАПИСЬ GPS',true);hideHint();requestScreenWakeLock();
-  watchId=navigator.geolocation.watchPosition(async position=>{
-    const p={lat:position.coords.latitude,lng:position.coords.longitude,accuracy:position.coords.accuracy||0,altitude:position.coords.altitude,timestamp:position.timestamp||Date.now()};
-    currentPosition=p;updateCoordinateChip();renderOverlay();
-    const route=routes.find(r=>r.id===activeRouteId);if(!route)return;
-    const last=route.points[route.points.length-1];const now=Date.now();
-    if(p.accuracy>100){setStatus(`ТОЧНОСТЬ ±${Math.round(p.accuracy)} М`,true);return;}
-    if(!last||distance(last,p)>3||(now-lastSavedAt)>8000){route.points.push(p);route.updatedAt=now;lastSavedAt=now;await dbPut('routes',route);renderOverlay();}
-    if(route.points.length===1){center={lat:p.lat,lng:p.lng};zoom=Math.max(zoom,16);renderMap();}
-    setStatus(`GPS ±${Math.round(p.accuracy)} М`,true);
-  },error=>{
-    const messages={1:'Разреши доступ к геолокации в настройках Safari',2:'iPhone пока не определил местоположение',3:'Не удалось получить координаты вовремя'};
-    toast(messages[error.code]||'Ошибка геолокации');setStatus('НЕТ СИГНАЛА',false);
-  },{enableHighAccuracy:true,maximumAge:1000,timeout:25000});
-}
-async function stopGPS(){
-  if(watchId!==null){navigator.geolocation.clearWatch(watchId);watchId=null;}
-  const route=routes.find(r=>r.id===activeRouteId);if(route){route.status='saved';route.updatedAt=Date.now();await dbPut('routes',route);}
-  activeRouteId=null;await releaseScreenWakeLock();$('#recordButton').classList.remove('recording');$('#recordText').textContent='Начать GPS-запись';setStatus('ЗАПИСЬ СОХРАНЕНА',false);renderMap();toast('Маршрут сохранён на этом устройстве');
-}
-$('#recordButton').addEventListener('click',()=>watchId===null?startGPS():stopGPS());
-$('#locateButton').addEventListener('click',()=>{
-  if(currentPosition){center={lat:currentPosition.lat,lng:currentPosition.lng};zoom=Math.max(zoom,16);renderMap();return;}
-  if(!navigator.geolocation){toast('Геолокация недоступна');return;}
-  if(!window.isSecureContext){toast('Открой сайт по HTTPS, чтобы включить GPS');return;}
-  navigator.geolocation.getCurrentPosition(position=>{currentPosition={lat:position.coords.latitude,lng:position.coords.longitude,accuracy:position.coords.accuracy};center={lat:currentPosition.lat,lng:currentPosition.lng};zoom=Math.max(zoom,16);renderMap();toast(`Местоположение найдено · ±${Math.round(currentPosition.accuracy)} м`);},()=>toast('Не удалось определить местоположение. Проверь разрешение Safari.'),{enableHighAccuracy:true,timeout:25000,maximumAge:5000});
-});
-$('#zoomIn').addEventListener('click',()=>changeZoom(1));$('#zoomOut').addEventListener('click',()=>changeZoom(-1));
-$('#expandButton').addEventListener('click',()=>{document.body.classList.toggle('expanded-map');setTimeout(renderMap,100);});
-$$('[data-mode]').forEach(button=>button.addEventListener('click',()=>setMode(button.dataset.mode)));
-$('#undoDraw').addEventListener('click',()=>{draftRoute.pop();$('#drawCount').textContent=`Точек линии: ${draftRoute.length}`;renderOverlay();});
-$('#cancelDraw').addEventListener('click',()=>{draftRoute=[];setMode('move');toast('Черновик линии удалён');});
-$('#finishDraw').addEventListener('click',async()=>{if(draftRoute.length<2){toast('Для маршрута нужно хотя бы две точки');return;}const route={id:id(),name:`Линия ${new Date().toLocaleDateString('ru-RU')}`,type:'manual',status:'saved',createdAt:Date.now(),updatedAt:Date.now(),color:'#9c84e8',points:[...draftRoute]};routes.unshift(route);await dbPut('routes',route);draftRoute=[];setMode('move');toast('Линия сохранена');openRouteDetail(route.id);});
-
-function showPanel(html){panelContent.innerHTML=html;panel.classList.remove('hidden');}
-function closePanel(){panel.classList.add('hidden');}
+function showPanel(html){$('#panelContent').innerHTML=html;$('#panel').classList.remove('hidden');}
+function closePanel(){$('#panel').classList.add('hidden');}
 $('#panelScrim').addEventListener('click',closePanel);
 function openLibrary(tab='routes'){
-  const routeCards=routes.map(route=>`<button class="list-item" data-open-route="${route.id}"><span class="list-icon">⌁</span><span class="list-copy"><strong>${escapeHTML(route.name)}</strong><span>${fmtDate(route.createdAt)} · ${route.points.length} точек · ${fmtDistance(routeDistance(route))}</span></span><span class="list-arrow">›</span></button>`).join('');
-  const pinCards=pins.map(pin=>`<button class="list-item" data-open-pin="${pin.id}"><span class="list-icon" style="background:${pin.color}22">${pin.emoji||'📍'}</span><span class="list-copy"><strong>${escapeHTML(pin.name)}</strong><span>${pin.photos.length} фото · ${pin.lat.toFixed(4)}, ${pin.lng.toFixed(4)}</span></span><span class="list-arrow">›</span></button>`).join('');
-  showPanel(`<div class="panel-title-row"><div><div class="eyebrow">ЛОКАЛЬНЫЙ АРХИВ</div><h2>Мои данные</h2></div><button class="icon-button" data-close-panel>×</button></div><div class="mode-row"><button class="mode-button ${tab==='routes'?'active':''}" data-library-tab="routes">Маршруты · ${routes.length}</button><button class="mode-button ${tab==='pins'?'active':''}" data-library-tab="pins">Точки · ${pins.length}</button></div><div class="item-list">${tab==='routes'?(routeCards||'<p class="muted">Пока нет маршрутов. Запиши GPS-трек или нарисуй линию на карте.</p>'):(pinCards||'<p class="muted">Пока нет точек. Выбери «Точка» и коснись нужного места на карте.</p>')}</div><div class="panel-actions"><button class="action-button" id="backupButton">Экспорт архива JSON</button><button class="action-button" id="importBackupButton">Импорт архива</button><input id="backupFile" type="file" accept="application/json,.json" hidden></div><p class="muted">Все данные хранятся в памяти сайта на этом устройстве. Регулярно экспортируй архив, чтобы сохранить копию.</p>`);
-  $$('[data-close-panel]').forEach(b=>b.addEventListener('click',closePanel));
-  $$('[data-library-tab]').forEach(b=>b.addEventListener('click',()=>openLibrary(b.dataset.libraryTab)));
-  $$('[data-open-route]').forEach(b=>b.addEventListener('click',()=>openRouteDetail(b.dataset.openRoute)));
-  $$('[data-open-pin]').forEach(b=>b.addEventListener('click',()=>openPinDetail(b.dataset.openPin)));
-  $('#backupButton').addEventListener('click',exportBackup);$('#importBackupButton').addEventListener('click',()=>$('#backupFile').click());$('#backupFile').addEventListener('change',importBackup);
+ const routeHtml=routes.slice().sort((a,b)=>(b.updatedAt||b.createdAt)-(a.updatedAt||a.createdAt)).map(r=>`<button class="list-item" data-route="${r.id}"><span class="list-icon">⌁</span><span class="list-copy"><strong>${escapeHTML(r.name)}</strong><span>${formatDate(r.createdAt)} · ${r.points?.length||0} точек · ${formatDistance(distanceOf(r))}</span></span><span class="list-arrow">›</span></button>`).join('');
+ const pinHtml=pins.slice().sort((a,b)=>(b.updatedAt||b.createdAt)-(a.updatedAt||a.createdAt)).map(p=>`<button class="list-item" data-pin="${p.id}"><span class="list-icon">${escapeHTML(p.emoji||'📍')}</span><span class="list-copy"><strong>${escapeHTML(p.name)}</strong><span>${p.photos?.length||0} фото · ${p.lat.toFixed(4)}, ${p.lng.toFixed(4)}</span></span><span class="list-arrow">›</span></button>`).join('');
+ showPanel(`<div class="panel-title-row"><div><div class="eyebrow">ЛОКАЛЬНЫЙ АРХИВ</div><h2>Мои данные</h2></div><button class="icon-button" data-close>×</button></div><div class="mode-tabs"><button class="mode-tab ${tab==='routes'?'active':''}" data-tab="routes">Маршруты · ${routes.length}</button><button class="mode-tab ${tab==='pins'?'active':''}" data-tab="pins">Точки · ${pins.length}</button></div><div class="item-list">${tab==='routes'?(routeHtml||'<p class="muted">Маршрутов пока нет. Запиши GPS или нарисуй линию.</p>'):(pinHtml||'<p class="muted">Точек пока нет. Включи режим «Точка» и коснись карты.</p>')}</div><div class="panel-actions"><button class="action-button" id="backupExport">Экспорт архива JSON</button><button class="action-button" id="backupImport">Импорт архива</button><input id="backupFile" type="file" accept="application/json,.json" hidden></div><p class="muted">Данные хранятся на этом устройстве. Периодически экспортируй резервную копию JSON с фотографиями.</p>`);
+ $('[data-close]')?.addEventListener('click',closePanel);$$('[data-tab]').forEach(b=>b.addEventListener('click',()=>openLibrary(b.dataset.tab)));$$('[data-route]').forEach(b=>b.addEventListener('click',()=>openRouteDetail(b.dataset.route)));$$('[data-pin]').forEach(b=>b.addEventListener('click',()=>openPinDetail(b.dataset.pin)));
+ $('#backupExport').addEventListener('click',exportBackup);$('#backupImport').addEventListener('click',()=>$('#backupFile').click());$('#backupFile').addEventListener('change',importBackup);
 }
-$('#libraryButton').addEventListener('click',()=>openLibrary('routes'));$('#menuButton').addEventListener('click',()=>openLibrary('routes'));
+$('#libraryButton').addEventListener('click',()=>openLibrary());$('#myDataButton').addEventListener('click',()=>openLibrary('pins'));
+function openRouteDetail(routeId){const r=routes.find(x=>x.id===routeId);if(!r)return;const isActive=r.id===activeRouteId;showPanel(`<div class="panel-title-row"><div><div class="eyebrow">${r.type==='gps'?'GPS-ТРЕК':'РУЧНАЯ ЛИНИЯ'}</div><h2>${escapeHTML(r.name)}</h2></div><button class="icon-button" data-close>×</button></div><div class="meta-grid"><div class="meta-box"><span>ДЛИНА</span><strong>${formatDistance(distanceOf(r))}</strong></div><div class="meta-box"><span>ВЕРШИНЫ</span><strong>${r.points.length}</strong></div><div class="meta-box"><span>ДАТА</span><strong>${formatDate(r.createdAt)}</strong></div><div class="meta-box"><span>ВРЕМЯ</span><strong>${formatDuration(r.startedAt||r.createdAt,r.endedAt||r.updatedAt||r.createdAt)}</strong></div></div><div class="panel-actions"><button class="action-button primary" id="showRoute">На карте</button>${r.type==='gps'&&r.status==='paused'?'<button class="action-button primary" id="resumeRoute">Продолжить GPS</button>':''}<button class="action-button" id="editRoute">Редактировать вершины</button><button class="action-button" id="renameRoute">Название и цвет</button><button class="action-button" id="exportGPX">Экспорт GPX</button>${!isActive?'<button class="action-button danger" id="deleteRoute">Удалить маршрут</button>':''}</div><p class="muted">В режиме редактирования перетаскивай круглые маркеры вершин. Изменения автоматически сохраняются.</p>`);
+ $('[data-close]')?.addEventListener('click',closePanel);$('#showRoute').addEventListener('click',()=>{fitRoute(r);closePanel();});$('#editRoute').addEventListener('click',()=>{editingRouteId=editingRouteId===r.id?null:r.id;$('#editToolbar').classList.toggle('hidden',!editingRouteId);closePanel();refreshAll();toast(editingRouteId?'Перетаскивай вершины маршрута':'Редактирование завершено');});if($('#resumeRoute'))$('#resumeRoute').addEventListener('click',()=>startGPS(r.id));$('#renameRoute').addEventListener('click',()=>openRouteForm(r));$('#exportGPX').addEventListener('click',()=>exportGPX(r));if($('#deleteRoute'))$('#deleteRoute').addEventListener('click',async()=>{if(!confirm('Удалить маршрут?'))return;await dbDelete('routes',r.id);routes=routes.filter(x=>x.id!==r.id);if(editingRouteId===r.id)editingRouteId=null;if(pendingResumeId===r.id)pendingResumeId=null;closePanel();refreshAll();toast('Маршрут удалён');});}
+function fitRoute(r){if(!r.points?.length)return;const bounds=L.latLngBounds(r.points.map(p=>[p.lat,p.lng]));map.fitBounds(bounds,{padding:[42,42],maxZoom:17});}
+function openRouteForm(existing=null){const color=existing?.color||COLORS[0];openModal(existing?'МАРШРУТ':'НОВАЯ ЛИНИЯ',existing?'Изменить маршрут':'Сохранить линию',`<div class="field"><label>Название маршрута</label><input id="routeName" maxlength="70" placeholder="Например, прогулка у реки" value="${escapeAttr(existing?.name||'')}" /></div><div class="field"><label>Цвет линии</label><div class="color-row" id="routeColors"></div></div><div class="form-footer"><button data-close-modal>Отмена</button><button class="save" id="saveRoute">Сохранить</button></div>`);
+ let selected=color;$('#routeColors').innerHTML=COLORS.map(c=>`<button class="color-choice ${c===selected?'selected':''}" data-color="${c}"><span style="background:${c}"></span></button>`).join('');$$('[data-color]').forEach(b=>b.addEventListener('click',()=>{selected=b.dataset.color;$$('[data-color]').forEach(x=>x.classList.toggle('selected',x===b));}));$('#saveRoute').addEventListener('click',async()=>{const name=$('#routeName').value.trim()||'Без названия';if(existing){existing.name=name;existing.color=selected;existing.updatedAt=Date.now();await dbPut('routes',existing);closeModal();openRouteDetail(existing.id);refreshAll();}else{const r={id:uid(),name,type:'manual',status:'saved',color:selected,createdAt:Date.now(),updatedAt:Date.now(),points:draftPoints.map(p=>({...p,timestamp:Date.now()}))};routes.unshift(r);await dbPut('routes',r);clearDraft();setMode('move');closeModal();refreshAll();toast('Линия сохранена');openRouteDetail(r.id);}});}
 
-function openRouteDetail(routeId){
-  const route=routes.find(r=>r.id===routeId);if(!route)return;
-  const distanceText=fmtDistance(routeDistance(route));
-  showPanel(`<div class="panel-title-row"><div><div class="eyebrow">${route.type==='gps'?'GPS-ТРЕК':'РУЧНАЯ ЛИНИЯ'}</div><h2>${escapeHTML(route.name)}</h2></div><button class="icon-button" data-close-panel>×</button></div><div class="meta-grid"><div class="meta-box"><span>ДЛИНА</span><strong>${distanceText}</strong></div><div class="meta-box"><span>ВЕРШИНЫ</span><strong>${route.points.length}</strong></div><div class="meta-box"><span>СОЗДАН</span><strong>${fmtDate(route.createdAt)}</strong></div><div class="meta-box"><span>ТИП</span><strong>${route.type==='gps'?'GPS-запись':'Нарисован вручную'}</strong></div></div><div class="panel-actions"><button class="action-button primary" id="showRoute">Показать на карте</button>${route.status==='paused'&&route.type==='gps'?'<button class="action-button primary" id="resumeRoute">Продолжить запись</button>':''}<button class="action-button" id="editRoute">${editRouteId===route.id?'Завершить редактирование':'Редактировать линию'}</button><button class="action-button" id="renameRoute">Изменить название</button><button class="action-button" id="exportGPX">Экспорт GPX</button>${route.status==='recording'?'':'<button class="action-button danger" id="deleteRoute">Удалить маршрут</button>'}</div><p class="muted">Чтобы редактировать геометрию, включи режим редактирования и перетаскивай круглые вершины на карте.</p>`);
-  $('[data-close-panel]')?.addEventListener('click',closePanel);
-  $('#showRoute').addEventListener('click',()=>{fitRoute(route);closePanel();});
-  $('#editRoute').addEventListener('click',()=>{editRouteId=editRouteId===route.id?null:route.id;closePanel();renderMap();toast(editRouteId?'Перетаскивай круглые вершины линии':'Редактирование завершено');});
-  if($('#resumeRoute'))$('#resumeRoute').addEventListener('click',()=>{activeRouteId=route.id;closePanel();startGPS();});
-  $('#renameRoute').addEventListener('click',()=>openRouteNameForm(route));
-  $('#exportGPX').addEventListener('click',()=>exportGPX(route));
-  if($('#deleteRoute'))$('#deleteRoute').addEventListener('click',async()=>{if(!confirm('Удалить этот маршрут?'))return;await dbDelete('routes',route.id);routes=routes.filter(r=>r.id!==route.id);if(activeRouteId===route.id)activeRouteId=null;if(editRouteId===route.id)editRouteId=null;closePanel();renderMap();toast('Маршрут удалён');});
-}
-function fitRoute(route){if(!route.points.length)return;const lats=route.points.map(p=>p.lat),lngs=route.points.map(p=>p.lng);center={lat:(Math.min(...lats)+Math.max(...lats))/2,lng:(Math.min(...lngs)+Math.max(...lngs))/2};zoom=Math.min(17,Math.max(13,zoom));renderMap();}
-function openRouteNameForm(route){openModal('РЕДАКТИРОВАНИЕ ЛИНИИ','Название маршрута',`<div class="field"><label>Название</label><input id="routeName" maxlength="70" value="${escapeAttr(route.name)}"></div><div class="field"><label>Цвет линии</label><div class="color-row" id="routeColors"></div></div><div class="form-footer"><button data-close-modal>Отмена</button><button class="save" id="saveRouteName">Сохранить</button></div>`);
-  let color=route.color||COLORS[0];$('#routeColors').innerHTML=COLORS.map(c=>`<button type="button" class="color-choice ${c===color?'selected':''}" data-color="${c}"><span style="background:${c}"></span></button>`).join('');$$('[data-color]').forEach(b=>b.addEventListener('click',()=>{color=b.dataset.color;$$('[data-color]').forEach(x=>x.classList.toggle('selected',x===b));}));$('#saveRouteName').addEventListener('click',async()=>{route.name=$('#routeName').value.trim()||'Без названия';route.color=color;route.updatedAt=Date.now();await dbPut('routes',route);closeModal();openRouteDetail(route.id);renderMap();});}
-function exportGPX(route){
-  const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
-  const points=route.points.map(p=>`<trkpt lat="${p.lat}" lon="${p.lng}">${p.altitude!==null&&p.altitude!==undefined?`<ele>${p.altitude}</ele>`:''}<time>${new Date(p.timestamp||route.createdAt).toISOString()}</time></trkpt>`).join('');
-  const xml=`<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="TRACE" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>${esc(route.name)}</name><trkseg>${points}</trkseg></trk></gpx>`;
-  downloadBlob(new Blob([xml],{type:'application/gpx+xml'}),`${safeName(route.name)}.gpx`);toast('GPX-файл подготовлен');
-}
+function openPinForm(position,existing=null){let color=existing?.color||COLORS[0],emoji=existing?.emoji||'📍';openModal(existing?'РЕДАКТИРОВАНИЕ ТОЧКИ':'НОВОЕ МЕСТО',existing?.name||'Добавить точку',`<div class="form-grid"><div class="field full"><label>Название места</label><input id="pinName" maxlength="70" placeholder="Например, старый мост" value="${escapeAttr(existing?.name||'')}" /></div><div class="field full"><label>Описание / заметка</label><textarea id="pinNote" maxlength="1800" placeholder="Что здесь находится? Что важно запомнить?">${escapeHTML(existing?.note||'')}</textarea></div><div class="field full"><label>Значок</label><div class="emoji-row" id="pinEmojis"></div></div><div class="field full"><label>Цвет метки</label><div class="color-row" id="pinColors"></div></div><div class="field full"><label>Фотографии места</label><input id="pinFiles" type="file" accept="image/*" multiple /><div class="field-help">Добавляй снимки места из галереи. Фотографии сохраняются локально вместе с точкой, с датой добавления.</div>${existing?.photos?.length?`<div class="field-help">Уже прикреплено: ${existing.photos.length} фото.</div>`:''}</div><div class="field"><label>Широта</label><input id="pinLat" inputmode="decimal" value="${position.lat.toFixed(6)}" /></div><div class="field"><label>Долгота</label><input id="pinLng" inputmode="decimal" value="${position.lng.toFixed(6)}" /></div></div><div class="form-footer"><button data-close-modal>Отмена</button><button class="save" id="savePin">${existing?'Сохранить':'Добавить точку'}</button></div>`);
+ $('#pinEmojis').innerHTML=EMOJIS.map(e=>`<button class="emoji-choice ${e===emoji?'selected':''}" data-emoji="${e}">${e}</button>`).join('');$$('[data-emoji]').forEach(b=>b.addEventListener('click',()=>{emoji=b.dataset.emoji;$$('[data-emoji]').forEach(x=>x.classList.toggle('selected',x===b));}));
+ $('#pinColors').innerHTML=COLORS.map(c=>`<button class="color-choice ${c===color?'selected':''}" data-color="${c}"><span style="background:${c}"></span></button>`).join('');$$('[data-color]').forEach(b=>b.addEventListener('click',()=>{color=b.dataset.color;$$('[data-color]').forEach(x=>x.classList.toggle('selected',x===b));}));
+ $('#savePin').addEventListener('click',async()=>{const lat=Number($('#pinLat').value.replace(',','.')),lng=Number($('#pinLng').value.replace(',','.'));if(!Number.isFinite(lat)||!Number.isFinite(lng)||Math.abs(lat)>90||Math.abs(lng)>180){toast('Проверь координаты');return;}const photoFiles=[...($('#pinFiles').files||[])];const photoItems=[];for(const file of photoFiles){if(!file.type.startsWith('image/'))continue;try{photoItems.push({id:uid(),blob:await compressImage(file),name:file.name,createdAt:Date.now()});}catch{photoItems.push({id:uid(),blob:file,name:file.name,createdAt:Date.now()});}}
+   const pin=existing||{id:uid(),createdAt:Date.now(),photos:[]};Object.assign(pin,{name:$('#pinName').value.trim()||'Без названия',note:$('#pinNote').value.trim(),emoji,color,lat,lng,photos:[...(pin.photos||[]),...photoItems],updatedAt:Date.now()});if(existing)pins=pins.map(x=>x.id===pin.id?pin:x);else pins.unshift(pin);await dbPut('pins',pin);closeModal();refreshAll();toast(existing?'Точка обновлена':'Точка добавлена');openPinDetail(pin.id);});}
+function openPinDetail(pinId){const p=pins.find(x=>x.id===pinId);if(!p)return;const photos=p.photos?.length?`<div class="photo-strip">${p.photos.map((ph,i)=>`<div class="photo-item"><img class="photo-thumb" data-photo="${i}" src="${URL.createObjectURL(ph.blob)}" alt="Фото ${i+1}" /><span>${formatDate(ph.createdAt)}</span></div>`).join('')}</div>`:'<div class="empty-photos">Фотографии пока не добавлены</div>';
+ showPanel(`<div class="panel-title-row"><div><div class="eyebrow">МЕТКА НА КАРТЕ</div><h2>${escapeHTML(p.emoji||'📍')} ${escapeHTML(p.name)}</h2></div><button class="icon-button" data-close>×</button></div>${photos}<div class="detail-description">${p.note?escapeHTML(p.note):'<span class="muted">Нет описания. Добавь заметку, чтобы запомнить это место.</span>'}</div><div class="meta-grid"><div class="meta-box"><span>ШИРОТА</span><strong>${p.lat.toFixed(6)}</strong></div><div class="meta-box"><span>ДОЛГОТА</span><strong>${p.lng.toFixed(6)}</strong></div><div class="meta-box"><span>ДОБАВЛЕНО</span><strong>${formatDate(p.createdAt)}</strong></div><div class="meta-box"><span>ФОТО</span><strong>${p.photos?.length||0}</strong></div></div><div class="panel-actions"><button class="action-button primary" id="focusPin">Показать на карте</button><button class="action-button" id="editPin">Изменить</button><button class="action-button" id="movePin">Переместить</button><button class="action-button" id="addPhoto">Добавить фото</button><button class="action-button" id="copyCoords">Копировать координаты</button><button class="action-button danger" id="deletePin">Удалить точку</button><input id="extraPhotos" type="file" accept="image/*" multiple hidden /></div><p class="muted">Сравнивай свои фотографии при повторном посещении: каждый снимок привязан к этой точке и хранит дату добавления.</p>`);
+ $('[data-close]')?.addEventListener('click',closePanel);$$('[data-photo]').forEach(img=>img.addEventListener('click',()=>showPhoto(p.photos[Number(img.dataset.photo)])));$('#focusPin').addEventListener('click',()=>{map.flyTo([p.lat,p.lng],Math.max(map.getZoom(),17));closePanel();});$('#editPin').addEventListener('click',()=>openPinForm({lat:p.lat,lng:p.lng},p));$('#movePin').addEventListener('click',()=>{movingPinId=p.id;setMode('move');closePanel();$('#mapHelp').classList.remove('hidden');$('#mapHelp b').textContent='Перемещение точки';$('#mapHelp small').textContent='Коснись нового места на карте';toast('Коснись нового места на карте');});$('#addPhoto').addEventListener('click',()=>$('#extraPhotos').click());$('#extraPhotos').addEventListener('change',async e=>{for(const file of [...e.target.files]){let blob=file;try{blob=await compressImage(file);}catch{}p.photos.push({id:uid(),blob,name:file.name,createdAt:Date.now()});}p.updatedAt=Date.now();await dbPut('pins',p);openPinDetail(p.id);});$('#copyCoords').addEventListener('click',async()=>{try{await navigator.clipboard.writeText(`${p.lat}, ${p.lng}`);toast('Координаты скопированы');}catch{toast('Копирование недоступно в этом браузере');}});$('#deletePin').addEventListener('click',async()=>{if(!confirm('Удалить точку вместе с фотографиями?'))return;await dbDelete('pins',p.id);pins=pins.filter(x=>x.id!==p.id);closePanel();refreshAll();toast('Точка удалена');});}
+function showPhoto(photo){const v=document.createElement('div');v.className='photo-viewer';const img=document.createElement('img');img.src=URL.createObjectURL(photo.blob);const close=document.createElement('button');close.textContent='×';close.onclick=()=>{URL.revokeObjectURL(img.src);v.remove();};v.onclick=e=>{if(e.target===v)close.click();};v.append(img,close);document.body.append(v);}
+async function compressImage(file){if(!file.type.startsWith('image/'))return file;const source=URL.createObjectURL(file);try{const img=await new Promise((resolve,reject)=>{const el=new Image();el.onload=()=>resolve(el);el.onerror=reject;el.src=source;});const scale=Math.min(1,1600/Math.max(img.width,img.height));const canvas=document.createElement('canvas');canvas.width=Math.round(img.width*scale);canvas.height=Math.round(img.height*scale);canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);return await new Promise(resolve=>canvas.toBlob(b=>resolve(b||file),'image/jpeg',.84));}finally{URL.revokeObjectURL(source);}}
 
-function openPinForm(latlng, existingId=null){
-  const existing=existingId?pins.find(p=>p.id===existingId):null;
-  let selectedColor=existing?.color||COLORS[0],selectedEmoji=existing?.emoji||'📍';
-  openModal(existing?'РЕДАКТИРОВАНИЕ ТОЧКИ':'НОВОЕ МЕСТО',existing?.name||'Добавить точку',`
-    <div class="form-grid">
-      <div class="field full"><label>Название места</label><input id="pinName" maxlength="70" placeholder="Например, старый мост" value="${escapeAttr(existing?.name||'')}"></div>
-      <div class="field full"><label>Заметка о месте</label><textarea id="pinNote" maxlength="1400" placeholder="Что важно запомнить? Как выглядит это место?">${escapeHTML(existing?.note||'')}</textarea></div>
-      <div class="field full"><label>Значок</label><div class="emoji-row" id="emojiChoices"></div></div>
-      <div class="field full"><label>Цвет метки</label><div class="color-row" id="pinColors"></div></div>
-      <div class="field full"><label>Фотографии места</label><input type="file" id="pinPhotos" accept="image/*" capture="environment" multiple><div class="field-help">Можно снять новые фотографии или выбрать несколько из галереи. Они сохраняются внутри TRACE на этом устройстве.</div>${existing?.photos?.length?`<div class="field-help">Уже сохранено фотографий: ${existing.photos.length}. Новые добавятся к существующим.</div>`:''}</div>
-      <div class="field"><label>Широта</label><input id="pinLat" inputmode="decimal" value="${latlng.lat.toFixed(6)}"></div>
-      <div class="field"><label>Долгота</label><input id="pinLng" inputmode="decimal" value="${latlng.lng.toFixed(6)}"></div>
-    </div><div class="form-footer"><button data-close-modal>Отмена</button><button class="save" id="savePin">${existing?'Сохранить изменения':'Создать точку'}</button></div>`);
-  $('#emojiChoices').innerHTML=EMOJIS.map(emoji=>`<button type="button" class="emoji-choice ${emoji===selectedEmoji?'selected':''}" data-emoji="${emoji}">${emoji}</button>`).join('');
-  $$('[data-emoji]').forEach(b=>b.addEventListener('click',()=>{selectedEmoji=b.dataset.emoji;$$('[data-emoji]').forEach(x=>x.classList.toggle('selected',x===b));}));
-  $('#pinColors').innerHTML=COLORS.map(c=>`<button type="button" class="color-choice ${c===selectedColor?'selected':''}" data-color="${c}"><span style="background:${c}"></span></button>`).join('');
-  $$('[data-color]').forEach(b=>b.addEventListener('click',()=>{selectedColor=b.dataset.color;$$('[data-color]').forEach(x=>x.classList.toggle('selected',x===b));}));
-  $('#savePin').addEventListener('click',async()=>{
-    const lat=Number($('#pinLat').value.replace(',','.')),lng=Number($('#pinLng').value.replace(',','.'));
-    if(!Number.isFinite(lat)||!Number.isFinite(lng)||Math.abs(lat)>90||Math.abs(lng)>180){toast('Проверь координаты');return;}
-    const files=[...($('#pinPhotos').files||[])];const photoBlobs=[];
-    for(const file of files){try{photoBlobs.push({id:id(),blob:await compressImage(file),name:file.name,createdAt:Date.now()});}catch{photoBlobs.push({id:id(),blob:file,name:file.name,createdAt:Date.now()});}}
-    const pin=existing||{id:id(),createdAt:Date.now(),photos:[]};
-    pin.name=$('#pinName').value.trim()||'Без названия';pin.note=$('#pinNote').value.trim();pin.emoji=selectedEmoji;pin.color=selectedColor;pin.lat=lat;pin.lng=lng;pin.photos=[...(pin.photos||[]),...photoBlobs];pin.updatedAt=Date.now();
-    if(existing){pins=pins.map(p=>p.id===existing.id?pin:p);}else pins.unshift(pin);
-    await dbPut('pins',pin);closeModal();renderMap();toast(existing?'Точка обновлена':'Точка сохранена');openPinDetail(pin.id);
-  });
-}
-function openPinDetail(pinId){
-  const pin=pins.find(p=>p.id===pinId);if(!pin)return;
-  const photos=pin.photos?.length?`<div class="photo-strip">${pin.photos.map((photo,index)=>`<div class="photo-item"><img class="photo-thumb" data-photo="${index}" src="${URL.createObjectURL(photo.blob)}" alt="Фото места ${index+1}"><span>${fmtDate(photo.createdAt)}</span></div>`).join('')}</div>`:'<div class="empty-photos">Фотографий пока нет</div>'; 
-  showPanel(`<div class="panel-title-row"><div><div class="eyebrow">СОХРАНЁННОЕ МЕСТО</div><h2>${pin.emoji||'📍'} ${escapeHTML(pin.name)}</h2></div><button class="icon-button" data-close-panel>×</button></div>${photos}<div class="detail-description">${pin.note?escapeHTML(pin.note):'<span class="muted">Пока нет заметки об этом месте.</span>'}</div><div class="meta-grid"><div class="meta-box"><span>ШИРОТА</span><strong>${pin.lat.toFixed(6)}</strong></div><div class="meta-box"><span>ДОЛГОТА</span><strong>${pin.lng.toFixed(6)}</strong></div><div class="meta-box"><span>ДОБАВЛЕНО</span><strong>${fmtDate(pin.createdAt)}</strong></div><div class="meta-box"><span>ФОТОГРАФИИ</span><strong>${pin.photos.length}</strong></div></div><div class="panel-actions"><button class="action-button primary" id="centerPin">Показать на карте</button><button class="action-button" id="editPin">Изменить точку</button><button class="action-button" id="movePin">Переместить на карте</button><button class="action-button" id="addPinPhoto">Добавить фото</button><button class="action-button" id="copyCoords">Копировать координаты</button><button class="action-button danger" id="deletePin">Удалить точку</button><input type="file" id="quickPhoto" accept="image/*" capture="environment" multiple hidden></div><p class="muted">Фотографии и заметки привязаны к координатам этой точки. При следующем посещении открой её, чтобы сравнить снимки с текущим видом.</p>`);
-  $('[data-close-panel]')?.addEventListener('click',closePanel);
-  $$('.photo-thumb').forEach(img=>img.addEventListener('click',()=>showPhoto(pin.photos[Number(img.dataset.photo)])));
-  $('#centerPin').addEventListener('click',()=>{center={lat:pin.lat,lng:pin.lng};zoom=Math.max(zoom,16);renderMap();closePanel();});
-  $('#editPin').addEventListener('click',()=>openPinForm({lat:pin.lat,lng:pin.lng},pin.id));
-  $('#movePin').addEventListener('click',()=>{movePinId=pin.id;setMode('move');closePanel();setHint('<b>Перемещение точки</b><br>Коснись нового места на карте, чтобы перенести сюда выбранную метку.');toast('Теперь коснись карты в новом месте');});
-  $('#addPinPhoto').addEventListener('click',()=>$('#quickPhoto').click());
-  $('#quickPhoto').addEventListener('change',async e=>{for(const file of [...e.target.files]){let blob=file;try{blob=await compressImage(file);}catch{}pin.photos.push({id:id(),blob,name:file.name,createdAt:Date.now()});}pin.updatedAt=Date.now();await dbPut('pins',pin);openPinDetail(pin.id);toast('Фотографии добавлены');});
-  $('#copyCoords').addEventListener('click',()=>navigator.clipboard?.writeText(`${pin.lat}, ${pin.lng}`).then(()=>toast('Координаты скопированы')).catch(()=>toast('Не удалось скопировать координаты')));
-  $('#deletePin').addEventListener('click',async()=>{if(!confirm('Удалить точку и её фотографии?'))return;await dbDelete('pins',pin.id);pins=pins.filter(p=>p.id!==pin.id);closePanel();renderMap();toast('Точка удалена');});
-}
-function showPhoto(photo){const viewer=document.createElement('div');viewer.className='photo-viewer';const image=document.createElement('img');image.src=URL.createObjectURL(photo.blob);const close=document.createElement('button');close.textContent='×';close.addEventListener('click',()=>{URL.revokeObjectURL(image.src);viewer.remove();});viewer.addEventListener('click',e=>{if(e.target===viewer)close.click();});viewer.append(image,close);document.body.appendChild(viewer);}
-async function compressImage(file){
-  if(!file.type.startsWith('image/'))return file;
-  const image=await new Promise((resolve,reject)=>{const url=URL.createObjectURL(file);const img=new Image();img.onload=()=>{URL.revokeObjectURL(url);resolve(img);};img.onerror=reject;img.src=url;});
-  const max=1800,scale=Math.min(1,max/Math.max(image.width,image.height));const canvas=document.createElement('canvas');canvas.width=Math.round(image.width*scale);canvas.height=Math.round(image.height*scale);canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);
-  return new Promise(resolve=>canvas.toBlob(blob=>resolve(blob||file),'image/jpeg',.84));
-}
-
-function openModal(eyebrow,title,body){$('#modalEyebrow').textContent=eyebrow;$('#modalTitle').textContent=title;$('#modalBody').innerHTML=body;modal.classList.remove('hidden');$$('[data-close-modal]').forEach(b=>b.addEventListener('click',closeModal));}
-function closeModal(){modal.classList.add('hidden');}
-modal.addEventListener('click',e=>{if(e.target.dataset.closeModal!==undefined)closeModal();});
-function escapeHTML(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function escapeAttr(value){return escapeHTML(value).replace(/`/g,'&#96;');}
-function safeName(value){return String(value||'trace').replace(/[^a-z0-9а-яё_-]+/gi,'_').slice(0,50)||'trace';}
-function downloadBlob(blob,filename){const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1500);}
-
+function openModal(eyebrow,title,html){$('#modalEyebrow').textContent=eyebrow;$('#modalTitle').textContent=title;$('#modalBody').innerHTML=html;$('#modal').classList.remove('hidden');$$('[data-close-modal]').forEach(b=>b.addEventListener('click',closeModal));}
+function closeModal(){$('#modal').classList.add('hidden');}
+$('#modal').addEventListener('click',e=>{if(e.target.dataset.closeModal!==undefined)closeModal();});
+function download(blob,name){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1200);}
+function exportGPX(r){const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));const points=(r.points||[]).map(p=>`<trkpt lat="${p.lat}" lon="${p.lng}">${p.altitude!=null?`<ele>${p.altitude}</ele>`:''}<time>${new Date(p.timestamp||r.createdAt).toISOString()}</time></trkpt>`).join('');const xml=`<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="TRACE" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>${esc(r.name)}</name><trkseg>${points}</trkseg></trk></gpx>`;download(new Blob([xml],{type:'application/gpx+xml'}),`${safeName(r.name)}.gpx`);toast('GPX подготовлен');}
+function safeName(v){return String(v||'trace').replace(/[^a-z0-9а-яё_-]+/gi,'_').slice(0,45)||'trace';}
 async function blobToDataURL(blob){return new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.readAsDataURL(blob);});}
-async function dataURLToBlob(data){const response=await fetch(data);return response.blob();}
-async function exportBackup(){
-  try{const serialPins=[];for(const pin of pins){const photos=[];for(const photo of pin.photos||[])photos.push({...photo,blob:await blobToDataURL(photo.blob)});serialPins.push({...pin,photos});}
-    const data={format:'TRACE_BACKUP',version:1,exportedAt:Date.now(),routes,pins:serialPins};downloadBlob(new Blob([JSON.stringify(data)],{type:'application/json'}),`TRACE-backup-${new Date().toISOString().slice(0,10)}.json`);toast('Архив подготовлен');
-  }catch(error){console.error(error);toast('Не удалось создать архив');}
-}
-async function importBackup(event){
-  const file=event.target.files?.[0];if(!file)return;
-  try{const data=JSON.parse(await file.text());if(data.format!=='TRACE_BACKUP'||!Array.isArray(data.routes)||!Array.isArray(data.pins))throw new Error('Формат файла не распознан');
-    for(const route of data.routes){if(route.status==='recording')route.status='saved';await dbPut('routes',route);}
-    for(const item of data.pins){const photos=[];for(const photo of item.photos||[])photos.push({...photo,blob:typeof photo.blob==='string'?await dataURLToBlob(photo.blob):photo.blob});await dbPut('pins',{...item,photos});}
-    routes=await dbAll('routes');pins=await dbAll('pins');closePanel();renderMap();toast('Архив импортирован');
-  }catch(error){console.error(error);toast('Не удалось импортировать этот архив');}event.target.value='';
-}
+async function dataURLToBlob(data){return await (await fetch(data)).blob();}
+async function exportBackup(){try{const out=[];for(const p of pins){const photos=[];for(const ph of p.photos||[])photos.push({...ph,blob:await blobToDataURL(ph.blob)});out.push({...p,photos});}const data={format:'TRACE_BACKUP',version:2,exportedAt:Date.now(),routes,pins:out};download(new Blob([JSON.stringify(data)],{type:'application/json'}),`TRACE-backup-${new Date().toISOString().slice(0,10)}.json`);toast('Архив подготовлен');}catch(e){console.error(e);toast('Не удалось создать архив');}}
+async function importBackup(e){const file=e.target.files?.[0];if(!file)return;try{const d=JSON.parse(await file.text());if(d.format!=='TRACE_BACKUP'||!Array.isArray(d.routes)||!Array.isArray(d.pins))throw new Error('Invalid format');for(const r of d.routes){if(r.status==='recording')r.status='paused';await dbPut('routes',r);}for(const p of d.pins){const photos=[];for(const ph of p.photos||[])photos.push({...ph,blob:typeof ph.blob==='string'?await dataURLToBlob(ph.blob):ph.blob});await dbPut('pins',{...p,photos});}routes=await dbAll('routes');pins=await dbAll('pins');closePanel();refreshAll();toast('Архив импортирован');}catch(err){console.error(err);toast('Не удалось импортировать архив');}e.target.value='';}
 
-// If the tab is reloaded during recording, preserve saved points and mark the last track paused.
-async function init(){
-  try{db=await openDB();routes=await dbAll('routes');pins=await dbAll('pins');
-    for(const route of routes){if(route.status==='recording'){route.status='paused';await dbPut('routes',route);}}
-  }catch(error){console.error(error);toast('Не удалось открыть локальное хранилище');}
-  renderMap();
-  if('serviceWorker' in navigator&&location.protocol.startsWith('http'))navigator.serviceWorker.register('./sw.js').catch(error=>console.warn('Service worker:',error));
-  if(location.protocol!=='https:'&&location.hostname!=='localhost')setHint('<b>Режим предпросмотра</b><br>Для разрешения GPS сайт нужно открыть по HTTPS.');
-}
+async function requestWakeLock(){try{if('wakeLock'in navigator)wakeLock=await navigator.wakeLock.request('screen');}catch(e){console.warn('Wake lock:',e);}}
+async function releaseWakeLock(){try{await wakeLock?.release();}catch{}wakeLock=null;}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&watchId!==null&&!wakeLock)requestWakeLock();});
+function updateRecordUI(isRecording){$('#recordButton').classList.toggle('recording',isRecording);$('#recordText').textContent=isRecording?'Остановить запись':'Начать GPS-запись';}
+async function startGPS(resumeId=null){if(!navigator.geolocation){toast('Браузер не поддерживает геолокацию');return;}if(!window.isSecureContext){toast('GPS доступен только на HTTPS');return;}if(watchId!==null)return;
+ if(resumeId){activeRouteId=resumeId;pendingResumeId=null;const r=routes.find(x=>x.id===resumeId);if(r){r.status='recording';r.updatedAt=Date.now();await dbPut('routes',r);}}
+ else{const r={id:uid(),name:`Прогулка ${new Date().toLocaleDateString('ru-RU')}`,type:'gps',status:'recording',color:'#9c84e8',createdAt:Date.now(),updatedAt:Date.now(),startedAt:Date.now(),points:[]};routes.unshift(r);activeRouteId=r.id;await dbPut('routes',r);}
+ updateRecordUI(true);status('GPS: поиск',true);requestWakeLock();refreshAll();
+ watchId=navigator.geolocation.watchPosition(async pos=>{const c=pos.coords,p={lat:c.latitude,lng:c.longitude,accuracy:c.accuracy||0,altitude:c.altitude,timestamp:pos.timestamp||Date.now()};currentPosition=p;renderCurrentPosition();const r=routes.find(x=>x.id===activeRouteId);if(!r)return;if(p.accuracy>100){status(`GPS ±${Math.round(p.accuracy)} м`,true);return;}const last=r.points[r.points.length-1];if(!last||metersBetween(last,p)>=3||Date.now()-lastSavedAt>=8000){r.points.push(p);r.updatedAt=Date.now();lastSavedAt=Date.now();await dbPut('routes',r);renderRoutes();}if(r.points.length===1){map.setView([p.lat,p.lng],Math.max(map.getZoom(),16));}status(`GPS ±${Math.round(p.accuracy)} м`,true);},async err=>{const msg={1:'Разреши геолокацию для TRACE в настройках Safari',2:'iPhone пока не определил местоположение',3:'Не удалось получить координаты вовремя'};toast(msg[err.code]||'Ошибка геолокации');status('GPS: нет сигнала',false);if(err.code===1){if(watchId!==null)navigator.geolocation.clearWatch(watchId);watchId=null;const r=routes.find(x=>x.id===activeRouteId);if(r){r.status='paused';r.updatedAt=Date.now();await dbPut('routes',r);}activeRouteId=null;updateRecordUI(false);await releaseWakeLock();refreshAll();}},{enableHighAccuracy:true,maximumAge:1000,timeout:25000});}
+async function stopGPS(){if(watchId!==null){navigator.geolocation.clearWatch(watchId);watchId=null;}const r=routes.find(x=>x.id===activeRouteId);if(r){r.status='saved';r.endedAt=Date.now();r.updatedAt=Date.now();await dbPut('routes',r);}activeRouteId=null;pendingResumeId=null;updateRecordUI(false);await releaseWakeLock();status('МАРШРУТ СОХРАНЁН',false);refreshAll();toast('Маршрут сохранён на устройстве');}
+$('#recordButton').addEventListener('click',()=>{if(watchId!==null)stopGPS();else startGPS(pendingResumeId);});
+$('#locateButton').addEventListener('click',()=>{if(!navigator.geolocation){toast('Геолокация недоступна');return;}if(!window.isSecureContext){toast('Открой сайт по HTTPS');return;}navigator.geolocation.getCurrentPosition(pos=>{const c=pos.coords;currentPosition={lat:c.latitude,lng:c.longitude,accuracy:c.accuracy||0};renderCurrentPosition();map.flyTo([c.latitude,c.longitude],Math.max(map.getZoom(),16),{duration:.7});status(`GPS ±${Math.round(c.accuracy||0)} м`,false);},err=>toast(err.code===1?'Разреши доступ к геолокации': 'Не удалось определить местоположение'),{enableHighAccuracy:true,maximumAge:5000,timeout:25000});});
+$('#zoomInButton').addEventListener('click',()=>map.zoomIn(.5));$('#zoomOutButton').addEventListener('click',()=>map.zoomOut(.5));
+$('#fullMapButton').addEventListener('click',()=>{const app=$('#app');app.classList.toggle('fullscreen-mode');$('#fullMapButton').textContent=app.classList.contains('fullscreen-mode')?'×':'⛶';setTimeout(()=>map.invalidateSize({animate:false}),180);});
+
+async function init(){try{db=await dbOpen();routes=await dbAll('routes');pins=await dbAll('pins');for(const r of routes){if(r.status==='recording'){r.status='paused';await dbPut('routes',r);}}}catch(e){console.error(e);toast('Не удалось открыть хранилище браузера');}
+ setupMap();refreshAll();const restored=routes.find(r=>r.status==='paused'&&r.type==='gps');if(restored){pendingResumeId=restored.id;status('ЕСТЬ НЕЗАВЕРШЁННЫЙ ТРЕК',false);$('#recordText').textContent='Продолжить запись';}
+ if('serviceWorker'in navigator&&location.protocol.startsWith('http'))navigator.serviceWorker.register('./sw.js?v=0.2').then(reg=>reg.update()).catch(e=>console.warn('SW registration:',e));
+ if(!window.isSecureContext)$('#mapHelp').querySelector('small').textContent='Для геолокации нужен HTTPS';}
 init();

@@ -1,12 +1,15 @@
 {
   "name": "TRACE — Personal Field Map",
   "short_name": "TRACE",
-  "description": "Личная карта маршрутов, точек и фотографий мест.",
-  "start_url": "./",
+  "description": "Личная карта маршрутов, GPS-треков и мест с фотографиями.",
+  "start_url": "./?v=0.2",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#0b0d12",
-  "theme_color": "#0b0d12",
+  "background_color": "#0a0c11",
+  "theme_color": "#0a0c11",
   "orientation": "any",
-  "icons": [{"src":"icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"},{"src":"apple-touch-icon.png","sizes":"180x180","type":"image/png"}]
+  "icons": [
+    {"src":"icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"},
+    {"src":"apple-touch-icon.png","sizes":"180x180","type":"image/png"}
+  ]
 }
